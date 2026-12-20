@@ -1,9 +1,11 @@
-// Six classic sorting algorithms on std::span, checked against std::sort.
+// Nine sorting algorithms on std::span, checked against std::sort.
 // Build: cl /EHsc /std:c++20 /W4 /O2 sorting.cpp
 
 #include <algorithm>
+#include <array>
 #include <concepts>
 #include <cstddef>
+#include <cstdint>
 #include <iostream>
 #include <random>
 #include <span>
@@ -120,6 +122,74 @@ void HeapSort(std::span<T> data)
 }
 
 // ---------------------------------------------------------------------------
+// Non-comparison sorts. These never compare two elements; they exploit the
+// representation of the key instead, so they are tied to a concrete type.
+// ---------------------------------------------------------------------------
+
+// Counting sort: O(n + k) with k = max - min + 1, stable in spirit, O(k) extra memory.
+// Count how often each value occurs, then write the values back in order.
+void CountingSort(std::span<int> data)
+{
+    if (data.empty()) return;
+    const auto [lo, hi] = std::minmax_element(data.begin(), data.end());
+    // hi - lo overflows for a range wider than INT_MAX; counting sort is the wrong tool then anyway.
+    std::vector<std::size_t> count(static_cast<std::size_t>(*hi - *lo) + 1);
+    const int base = *lo;
+    for (int x : data) ++count[static_cast<std::size_t>(x - base)];
+
+    std::size_t k = 0;
+    for (std::size_t v = 0; v < count.size(); ++v)
+        for (std::size_t c = 0; c < count[v]; ++c)
+            data[k++] = base + static_cast<int>(v);
+}
+
+// Radix sort (LSD, base 256): O(4n) for 32-bit ints, O(n) extra memory.
+// Four stable counting passes, one per byte, from the least significant byte up.
+// Flipping the sign bit makes the unsigned order equal to the signed order.
+void RadixSort(std::span<int> data)
+{
+    constexpr std::uint32_t signBit = 0x8000'0000u;
+    std::vector<std::uint32_t> keys(data.size());
+    for (std::size_t i = 0; i < data.size(); ++i)
+        keys[i] = static_cast<std::uint32_t>(data[i]) ^ signBit;
+
+    std::vector<std::uint32_t> tmp(keys.size());
+    for (int shift = 0; shift < 32; shift += 8) {
+        std::array<std::size_t, 257> count{};           // count[b + 1] = how many have byte b
+        for (std::uint32_t k : keys) ++count[((k >> shift) & 0xFFu) + 1];
+        for (std::size_t b = 0; b < 256; ++b)           // prefix sum: count[b] = first slot for byte b
+            count[b + 1] += count[b];
+        for (std::uint32_t k : keys)                    // scatter in order, so the pass is stable
+            tmp[count[(k >> shift) & 0xFFu]++] = k;
+        keys.swap(tmp);
+    }
+    for (std::size_t i = 0; i < data.size(); ++i)
+        data[i] = static_cast<int>(keys[i] ^ signBit);
+}
+
+// Bucket sort: O(n) on average for uniform input in [0, 1), O(n^2) worst case.
+// Spread the values over n buckets by magnitude, sort each small bucket, concatenate.
+// Requires every value in [0, 1): a negative double cast to size_t is undefined behaviour.
+void BucketSort(std::span<double> data)
+{
+    const std::size_t n = data.size();
+    if (n < 2) return;
+
+    std::vector<std::vector<double>> buckets(n);
+    for (double x : data) {
+        auto b = static_cast<std::size_t>(x * static_cast<double>(n));
+        if (b >= n) b = n - 1;                          // guard against rounding just below 1.0
+        buckets[b].push_back(x);
+    }
+
+    std::size_t k = 0;
+    for (std::vector<double>& bucket : buckets) {
+        InsertionSort(std::span<double>{bucket});       // buckets are tiny, insertion sort is fast here
+        for (double x : bucket) data[k++] = x;
+    }
+}
+
+// ---------------------------------------------------------------------------
 // Demo: every algorithm must reproduce std::sort on the same input.
 // ---------------------------------------------------------------------------
 
@@ -165,11 +235,23 @@ int main()
     std::vector<std::string> words = {"pear", "apple", "fig", "banana", "kiwi",
                                       "apple", "cherry", "date", "fig"};
 
+    std::uniform_real_distribution<double> unit(0.0, 1.0);
+    std::vector<double> reals(1000);
+    for (double& x : reals) x = unit(rng);
+
     bool ok = true;
     ok &= checkAll("random ints", ints);
+    ok &= check<int>("counting",  CountingSort, ints);
+    ok &= check<int>("radix",     RadixSort,    ints);
     ok &= checkAll("already sorted ints", sorted);
+    ok &= check<int>("counting",  CountingSort, sorted);
+    ok &= check<int>("radix",     RadixSort,    sorted);
     ok &= checkAll("empty", std::vector<int>{});
+    ok &= check<int>("counting",  CountingSort, {});
+    ok &= check<int>("radix",     RadixSort,    {});
     ok &= checkAll("strings", words);
+    ok &= checkAll("doubles in [0, 1)", reals);
+    ok &= check<double>("bucket",  BucketSort,   reals);
 
     std::cout << (ok ? "all sorts agree with std::sort\n" : "SOME SORTS ARE WRONG\n");
     return ok ? 0 : 1;
